@@ -80,12 +80,19 @@
 // thanks to Greg Cook and the team behind reveng.sourceforge.net.
 
 /** Changelog
+ * 2026-11-13 TheItschi:  Check CRC before replacing the data, a corrupted frame no longer discards the last valid frame
+ *                        Also reject frames that pass the 8 bit CRC but are implausible (temperature is sent twice, humidity is BCD)
+ *                        ESP8266: Capture the complete SPI transfer in the nSEL interrupt instead of 1 interrupt per clock edge
+ *                        Log every received frame with its result at INFO level
  * 2026-11-05 TheItschi:  Enable Interval setting (TimerOption), was taken from 'Sleep time' (default 0 = never read)
  *                        Fix inverted 5 min interval check for rain rate and lightning strikes (were always 0)
  *                        Fix lightning reference count init (-1 on unsigned), use first valid frame as reference
  *                        Add raw lightning strike counter as value 2
  *                        Fix ISR buffer overflow check writing 1 byte past ISR buffer
  *                        Number of values, VType and default value names now depend on the selected function
+ *                        UV has a 2nd value (always 0), as a Domoticz UV device expects "UV;temp"
+ *                        Use the default interval for existing tasks that were saved with interval 0
+ *                        Detach the interrupts on exit, reset the rain reference after a counter reset
  * 2025-01-12 tonhuisman: Add support for MQTT AutoDiscovery (not supported)
  *                        Uncrustify source
  * 2023-07-24 tonhuisman: Fix compilation issues
@@ -157,7 +164,7 @@ uint8_t P046_getValueCount(int choice) {
   switch (choice) {
     case 0: // Main + Temp/Hygro
     case 2: // Rain
-    case 3: // UV: 2nd value is a placeholder, formatUserVar returns nothing for values beyond the count
+    case 3: // UV: 2nd value is always 0, a Domoticz UV device expects "UV;temp"
     case 4: // Lightning strikes
       return 2;
     case 1: // Wind
@@ -258,7 +265,7 @@ boolean Plugin_046(uint8_t function, struct EventStruct *event, String& string)
         }
         case (3):
         {
-          addHtml(F("<TR><TD>Value 1: UV, 1 decimal</TD>"));
+          addHtml(F("<TR><TD>Value 1: UV, 1 decimal<BR>Value 2: always 0 (Domoticz UV device expects \"UV;temp\")</TD>"));
           break;
         }
         case (4):
@@ -351,6 +358,9 @@ boolean Plugin_046(uint8_t function, struct EventStruct *event, String& string)
     case PLUGIN_EXIT:
     {
       if (P046_data && (PCONFIG(0) == 0)) { // Only destruct instance when main unit is stopped
+        if (P046_data->Plugin_046_SCLKpin >= 0) { detachInterrupt(P046_data->Plugin_046_SCLKpin); }
+
+        if (P046_data->Plugin_046_nSELpin >= 0) { detachInterrupt(P046_data->Plugin_046_nSELpin); }
         delete P046_data;
         P046_data = nullptr;
       }
@@ -363,7 +373,7 @@ boolean Plugin_046(uint8_t function, struct EventStruct *event, String& string)
         P046_data = new (std::nothrow) P046_data_struct();
       }
 
-      // Tasks saved before the interval was configurable have interval 0 and would only be read once
+      // Tasks saved before the interval was configurable can have interval 0 and would only be read once
       // at boot, before the first frame arrived, leaving their values at 0 forever.
       if (Settings.TaskDeviceTimer[event->TaskIndex] == 0) {
         Settings.TaskDeviceTimer[event->TaskIndex] = (Settings.Delay > 0) ? Settings.Delay : 60;
@@ -531,11 +541,11 @@ boolean Plugin_046(uint8_t function, struct EventStruct *event, String& string)
 
               if (rainnow > Plugin_046_lastraincount)
               { // per 5 min * 12 = per hour
-                Plugin_046_rainmmph      = static_cast<float>(rainnow - Plugin_046_lastraincount) * 12.0f;
-                Plugin_046_lastraincount = rainnow;
+                Plugin_046_rainmmph = static_cast<float>(rainnow - Plugin_046_lastraincount) * 12.0f;
               } else {
                 Plugin_046_rainmmph = 0;
               }
+              Plugin_046_lastraincount = rainnow; // Also after a counter reset (f.e. battery change)
             }
             UserVar.setFloat(event->TaskIndex, 0, Plugin_046_rainmmph);
             UserVar.setFloat(event->TaskIndex, 1, raincnt);
